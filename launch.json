@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH04",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "TimeLockMerkleDropH04 (TLMD04) is the standalone Hour 04 vault for Secret Santa on Sepolia. It records one claim per index from 2026-12-30 21:00 UTC until 2026-12-31 21:00 UTC (exclusive). Claims incur no protocol fees, mint no tokens and transfer no funds. The Merkle root, claim window and owner are fixed in the bytecode. Only the owner can sweep native ETH at or after expiry."
+}

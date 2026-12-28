@@ -5,7 +5,8 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {TimeLockMerkleDropH04} from "../src/TimeLockMerkleDropH04.sol";
 import {DropFixture, RejectingReceiver, ReenteringOwner, ClaimingReceiver} from "./utils/DropFixture.sol";
 
-/// @notice Native ETH custody and the owner's post-expiry sweep, on the contract exactly as built.
+/// @notice Native ETH custody and the owner's post-expiry sweep, on the contract exactly as built
+/// (and, where a recorded claim is needed, on the same runtime with only the root swapped).
 contract TimeLockMerkleDropH04SweepTest is DropFixture {
     address internal funder = makeAddr("funder");
     address payable internal treasury = payable(makeAddr("treasury"));
@@ -151,6 +152,36 @@ contract TimeLockMerkleDropH04SweepTest is DropFixture {
         assertEq(address(drop).balance, 2 ether);
     }
 
+    /// @dev The vault's own `receive` would accept the ETH back: the call would succeed, log a sweep of
+    /// the whole balance and move nothing. It is refused, whatever the balance and however often.
+    function test_sweep_revertsForTheVaultItselfAsRecipient() public {
+        _fund(2 ether);
+        vm.warp(EXPIRES_AT);
+        vm.recordLogs();
+        for (uint256 i; i < 2; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH04.SelfRecipient.selector);
+            vm.prank(LAUNCH_OWNER);
+            drop.sweepAfterExpiry(payable(address(drop)));
+        }
+        assertEq(vm.getRecordedLogs().length, 0, "no SweptAfterExpiry, no NativeReceived");
+        assertEq(address(drop).balance, 2 ether);
+
+        // Nothing is blocked: the owner names a real recipient.
+        vm.prank(LAUNCH_OWNER);
+        drop.sweepAfterExpiry(treasury);
+        assertEq(treasury.balance, 2 ether);
+        assertEq(address(drop).balance, 0);
+    }
+
+    function testFuzz_sweep_vaultAsRecipientNeverSucceeds(address caller, uint256 time, uint96 amount) public {
+        vm.deal(address(drop), amount);
+        vm.warp(time);
+        vm.prank(caller);
+        (bool ok,) = address(drop).call(abi.encodeCall(drop.sweepAfterExpiry, (payable(address(drop)))));
+        assertFalse(ok, "a sweep to the vault itself must never succeed");
+        assertEq(address(drop).balance, amount);
+    }
+
     function test_sweep_revertsWhenEmpty() public {
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH04.NothingToSweep.selector);
@@ -232,14 +263,15 @@ contract TimeLockMerkleDropH04SweepTest is DropFixture {
         assertEq(address(drop).balance, 0);
     }
 
+    /// @dev The recipient holds a leaf and a proof that would be accepted inside the window.
     function test_sweep_recipientCannotClaimWhileBeingPaid() public {
-        ClaimingReceiver claiming = new ClaimingReceiver(drop, PRODUCTION_ROOT);
-        _fund(2 ether);
+        ClaimingReceiver claiming = new ClaimingReceiver(fixture, fixtureLeaves[0], _proof(0));
+        vm.deal(address(fixture), 2 ether);
         vm.warp(EXPIRES_AT);
         vm.prank(LAUNCH_OWNER);
-        drop.sweepAfterExpiry(payable(address(claiming)));
+        fixture.sweepAfterExpiry(payable(address(claiming)));
         assertEq(claiming.nestedError(), TimeLockMerkleDropH04.DropExpired.selector);
-        assertFalse(drop.isClaimed(999));
+        assertFalse(fixture.isClaimed(999));
         assertEq(address(claiming).balance, 2 ether);
     }
 
@@ -248,21 +280,24 @@ contract TimeLockMerkleDropH04SweepTest is DropFixture {
     // ---------------------------------------------------------------------------------------------
 
     function test_sweep_leavesClaimRecordsIntact() public {
-        _fund(2 ether);
+        vm.prank(funder);
+        (bool funded,) = address(fixture).call{value: 2 ether}("");
+        assertTrue(funded, "funding failed");
         vm.warp(UNLOCK_AT + 5);
         vm.prank(stranger);
-        drop.claim(42, PRODUCTION_ROOT, _noProof());
+        fixture.claim(42, fixtureLeaves[2], _proof(2));
 
         vm.warp(EXPIRES_AT);
         vm.prank(LAUNCH_OWNER);
-        drop.sweepAfterExpiry(treasury);
+        fixture.sweepAfterExpiry(treasury);
+        assertEq(treasury.balance, 2 ether);
 
-        assertTrue(drop.isClaimed(42));
-        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(42);
+        assertTrue(fixture.isClaimed(42));
+        (address claimant, bytes32 leaf, uint64 claimedAt) = fixture.claimRecord(42);
         assertEq(claimant, stranger);
-        assertEq(leaf, PRODUCTION_ROOT);
+        assertEq(leaf, fixtureLeaves[2]);
         assertEq(claimedAt, UNLOCK_AT + 5);
-        assertEq(drop.totalSupply(), 0);
+        assertEq(fixture.totalSupply(), 0);
     }
 
     function test_sweep_ownerHasNoPowerOverClaims() public {

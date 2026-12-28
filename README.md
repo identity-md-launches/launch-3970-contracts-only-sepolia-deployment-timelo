@@ -4,8 +4,8 @@ Hour 04 of 24 in the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for c
 *"Hour 04 — Apollonian Gasket: Curvature (-1, 2, 2, 3) Flips Without Breaking"*.
 
 A single standalone contract for a contracts-only launch on Sepolia. It is a **non-token, time-locked
-Merkle claim vault**: during one 24-hour window, anyone who presents a `(leaf, proof)` pair that verifies
-against a fixed Merkle root has that claim recorded on chain. A claim is a record and an event. Nothing
+Merkle claim vault**: during one 24-hour window, anyone who presents a `(leaf, proof)` pair with a
+non-empty proof that verifies against a fixed Merkle root has that claim recorded on chain. A claim is a record and an event. Nothing
 is minted, nothing is paid out, no fee is taken.
 
 | | |
@@ -45,14 +45,15 @@ Views
 - `isClaimed(uint256 index)` → whether the index holds a claim (packed bitmap, 256 indices per word).
 - `claimRecord(uint256 index)` → `(address claimant, bytes32 leaf, uint64 claimedAt)`, all zero if unclaimed.
 - `verifyLeaf(bytes32 leaf, bytes32[] proof)` → OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`.
-  Independent of time and of what has been claimed.
+  Independent of time and of what has been claimed. It is exactly that library check, so it answers
+  `true` for `(MERKLE_ROOT, [])`; `claim` is stricter and refuses an empty proof.
 
 `claim(uint256 index, bytes32 leaf, bytes32[] proof)` — checks, in this order:
 
 1. `block.timestamp < UNLOCK_AT` → `NotYetUnlocked()`
 2. `block.timestamp >= EXPIRES_AT` → `DropExpired()`
 3. index already claimed → `AlreadyClaimed()`
-4. `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false → `InvalidProof()`
+4. `proof` is empty, or `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false → `InvalidProof()`
 
 then sets the index's bit, stores `(msg.sender, leaf, uint64(block.timestamp))` and emits
 `DropClaimed(uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt)`.
@@ -63,6 +64,8 @@ It is not payable, makes no external call and moves no value.
 - caller is not `OWNER` → `NotOwner()`
 - `block.timestamp < EXPIRES_AT` → `NotYetExpired()`
 - `to == address(0)` → `ZeroRecipient()`
+- `to` is the vault itself → `SelfRecipient()` (its own `receive` would take the ETH straight back, so
+  the call would log a sweep and move nothing)
 - balance is zero → `NothingToSweep()`
 - recipient refuses the ETH → `SweepFailed()` (nothing is lost; the owner names another recipient)
 
@@ -88,12 +91,21 @@ fallback: calls with unknown calldata revert.
 - **`leaf` is opaque to the contract.** The brief fixes the check as `MerkleProof.verify(proof,
   MERKLE_ROOT, leaf)` with the leaf supplied by the caller, and gives the root but not the leaf encoding.
   The contract therefore does not derive the leaf from `index` or `msg.sender`.
+- **The tree has at least two leaves.** `claim` refuses an empty proof, because the root is public and
+  `MerkleProof.verify` with no siblings only compares the leaf with the root. Every leaf of a tree with
+  two or more leaves has at least one sibling, so no holder is affected. A tree with a single leaf would
+  be unclaimable: its only leaf is the root and its only proof is the empty one. The brief does not
+  state the number of leaves; a 24-drop series with a Merkle root per hour is taken to have several.
+  **The requester must confirm this against the published tree before launch** (see "Before the launch").
 - **Sorted-pair keccak256 tree.** `MerkleProof.verify` hashes each pair in sorted order. The tree behind
   `MERKLE_ROOT` must have been built that way (as OpenZeppelin's `merkle-tree` library does).
 - **Timestamps.** The window is measured with `block.timestamp`. A block proposer can shift it by a few
   seconds, which matters only for a claim sent in the very first or very last seconds of the window.
 - **Chosen values.** No number in the brief was left open, so none was chosen here. The owner address is
-  the launch's.
+  the launch's: the launch terms this work was built to name `0x293a101c65a367263141e0f354f1c6fcd190cef3`
+  as the owner, and with zero constructor arguments it has to be a constant rather than a manifest
+  argument. Whoever admits the launch should compare the constant with the launch's owner record once
+  more, since it cannot be changed after deployment.
 
 ## Known properties of the specified design
 
@@ -106,10 +118,14 @@ These follow from the behaviour the brief specifies. They are covered by tests n
    be shut out: a claimant whose intended index was taken can still claim under another one. If the leaf
    preimage commits to an index and an account, whoever reads the records must check that the recorded
    `index` and `claimant` match the leaf, and ignore records that do not.
-2. **The root itself verifies with an empty proof**, and so does any inner node with the upper part of
-   a proof. That is how `MerkleProof.verify` works for every root; rejecting it on chain would also
-   break a single-leaf tree, whose only leaf *is* the root. Consumers of `DropClaimed` and `claimRecord`
-   must accept only leaves that belong to the published leaf set.
+2. **An inner node of the tree verifies with the upper part of a published proof.** That is how
+   `MerkleProof.verify` works for every tree whose leaves and inner nodes are not told apart on chain.
+   `claim` refuses the simplest case, the public root with an empty proof, which needs no knowledge of
+   the tree at all. It cannot refuse the others: that takes either the fixed depth of the tree or the
+   leaf derived on chain from its preimage, and the brief gives neither. Unlike the root, an inner node
+   is not known to an outsider until proofs are published or used. Consumers of `DropClaimed` and
+   `claimRecord` must accept only leaves that belong to the published leaf set. `verifyLeaf` is the
+   plain library check and still answers `true` for `(MERKLE_ROOT, [])`.
 3. **A claim carries no value**, so none of the above moves funds. What is at stake is only what an
    off-chain reader concludes from the records, which is why points 1 and 2 are that reader's checks.
 
@@ -121,6 +137,8 @@ Before the launch
   looks at the clock: deployed during the window the contract works for what is left of it, deployed
   after `EXPIRES_AT` it deploys fine and no claim can ever succeed.
 - Check `MERKLE_ROOT` against the tree that will be published. It cannot be changed afterwards.
+- Check that this tree has **two or more leaves**. With a single leaf nobody could claim (see
+  "Assumptions"), and nothing can be changed after deployment.
 
 During the window
 
@@ -174,10 +192,11 @@ The tests read no environment variable, need no network and pass in any order.
 
 How the fixed root is tested. The leaves behind `MERKLE_ROOT` are not in this repository, so:
 
-- every time, bitmap and sweep branch is exercised on the contract **exactly as built**, using the one
-  pair that can be formed without the leaf data, `(MERKLE_ROOT, [])`;
-- real multi-level proofs are exercised on the **same runtime bytecode with only the 32-byte root
-  replaced** (`vm.etch`) by the root of a tree built in the test. The fixture refuses to run unless the
+- constants, time gating, every refusal and the sweep are exercised on the contract **exactly as built**.
+  The one pair that can be formed for it without the leaf data, `(MERKLE_ROOT, [])`, is refused by
+  `claim`, so no claim can be recorded on that instance in a test;
+- every successful claim, the bitmap and real multi-level proofs are exercised on the **same runtime
+  bytecode with only the 32-byte root replaced** (`vm.etch`) by the root of a tree built in the test. The fixture refuses to run unless the
   root was found as a `PUSH32` operand and the patched contract reports and enforces the new root.
 
 What is proven, with `vm.warp` at the exact boundaries:
@@ -187,15 +206,20 @@ What is proven, with `vm.warp` at the exact boundaries:
   reverts `DropExpired` at `EXPIRES_AT` and at any later time;
 - `InvalidProof` for a foreign leaf, a neighbour's proof, an empty, truncated, extended or bit-flipped
   proof, and for arbitrary fuzzed input; the order of the four checks;
+- `InvalidProof` for the public root with an empty proof: on the contract as built at `UNLOCK_AT` and at
+  `EXPIRES_AT - 1`, for any index, caller and leaf (fuzz), with no record and no event left behind, and
+  the holder of an index still claiming it afterwards; a single-leaf tree cannot be claimed;
 - the event's topics and data, the stored record, `msg.sender` (not `tx.origin`) as claimant;
 - the bitmap at word boundaries and at `type(uint256).max`, and that it is in fact packed;
 - `sweepAfterExpiry`: reverts at `EXPIRES_AT - 1` and at every earlier time, succeeds at `EXPIRES_AT`,
   reverts for every non-owner at every time (the deployer included), zero recipient, empty vault,
-  refusing recipient, a nested sweep stopped by the reentrancy guard, a recipient that tries to claim;
+  the vault itself as recipient (for any caller, time and balance), refusing recipient, a nested sweep
+  stopped by the reentrancy guard, a recipient that tries to claim;
 - the constructor at every phase and at fuzzed timestamps and deployers;
 - invariants over random sequences of warps, claims, deposits and sweeps: claims only inside the
-  window, once per index and only with a valid proof; records permanent and exact; ETH conserved and
-  leaving only through the owner's sweep after expiry; `totalSupply()` always 0;
+  window, once per index, only with a valid proof and never with an empty one; records permanent and
+  exact; ETH conserved and leaving only through the owner's sweep after expiry, never "to" the vault
+  itself; `totalSupply()` always 0;
 - the launch shape: CREATE2 from the creation code with no arguments, runtime under EIP-170, no
   `DELEGATECALL`, `CALLCODE` or `SELFDESTRUCT`, no unlinked library, owner neither factory nor origin.
 

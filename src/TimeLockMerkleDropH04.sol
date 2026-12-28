@@ -9,8 +9,8 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// "Hour 04 - Apollonian Gasket: Curvature (-1, 2, 2, 3) Flips Without Breaking".
 ///
 /// A non-token, time-locked Merkle claim vault. A claim is a record, not a transfer: whoever presents a
-/// `(leaf, proof)` pair that verifies against `MERKLE_ROOT` while the 24-hour window is open has the claim
-/// recorded under the `index` they chose. The contract mints nothing, charges nothing and pays nothing out.
+/// `(leaf, proof)` pair with a non-empty proof that verifies against `MERKLE_ROOT` while the 24-hour window
+/// is open has the claim recorded under the `index` they chose. The contract mints nothing, charges nothing and pays nothing out.
 ///
 /// @dev Design constraints, all deliberate:
 /// - zero constructor arguments; every parameter is a compile-time constant, and the constructor never
@@ -78,7 +78,7 @@ contract TimeLockMerkleDropH04 is ReentrancyGuard {
     error DropExpired();
     /// @notice `claim` was called for an index that already holds a claim.
     error AlreadyClaimed();
-    /// @notice The `(leaf, proof)` pair does not verify against `MERKLE_ROOT`.
+    /// @notice The proof is empty, or the `(leaf, proof)` pair does not verify against `MERKLE_ROOT`.
     error InvalidProof();
     /// @notice The caller is not `OWNER`.
     error NotOwner();
@@ -86,6 +86,8 @@ contract TimeLockMerkleDropH04 is ReentrancyGuard {
     error NotYetExpired();
     /// @notice `sweepAfterExpiry` was given the zero address as recipient.
     error ZeroRecipient();
+    /// @notice `sweepAfterExpiry` was given the vault itself as recipient, which would move nothing.
+    error SelfRecipient();
     /// @notice `sweepAfterExpiry` was called while the vault holds no native ETH.
     error NothingToSweep();
     /// @notice The recipient of `sweepAfterExpiry` refused the ETH.
@@ -136,6 +138,8 @@ contract TimeLockMerkleDropH04 is ReentrancyGuard {
     }
 
     /// @notice Whether `(leaf, proof)` verifies against `MERKLE_ROOT`. Independent of time and of claims.
+    /// @dev Exactly OpenZeppelin's check, so `(MERKLE_ROOT, [])` is true here as it is for every root.
+    /// `claim` is stricter: it also refuses an empty proof.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
@@ -147,9 +151,14 @@ contract TimeLockMerkleDropH04 is ReentrancyGuard {
     /// @notice Records a claim of `leaf` under `index` for the caller.
     /// @dev Checks run in this order: `NotYetUnlocked`, `DropExpired`, `AlreadyClaimed`, `InvalidProof`.
     /// Makes no external call and moves no value.
+    ///
+    /// An empty proof is refused with `InvalidProof`. `MerkleProof.verify` with no siblings only compares
+    /// `leaf` with the root, and `MERKLE_ROOT` is public, so without this anyone could record a claim
+    /// knowing nothing of the tree. It follows that the tree behind `MERKLE_ROOT` must have at least two
+    /// leaves: the only leaf of a single-leaf tree is the root and could never be claimed.
     /// @param index Slot of the claim in the packed bitmap; each index can be claimed once.
     /// @param leaf Leaf hash, exactly as it appears in the Merkle tree.
-    /// @param proof Sibling hashes from the leaf up to `MERKLE_ROOT` (sorted-pair keccak256).
+    /// @param proof Sibling hashes from the leaf up to `MERKLE_ROOT` (sorted-pair keccak256); at least one.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
@@ -158,7 +167,7 @@ contract TimeLockMerkleDropH04 is ReentrancyGuard {
         uint256 mask = 1 << (index & 0xff);
         uint256 word = _claimedBitMap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
-        if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (proof.length == 0 || !MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         // Casting to uint64 is safe: block.timestamp < EXPIRES_AT < 2**64 was checked above.
         // forge-lint: disable-next-line(unsafe-typecast)
@@ -177,11 +186,13 @@ contract TimeLockMerkleDropH04 is ReentrancyGuard {
 
     /// @notice Sends the vault's whole native ETH balance to `to`. Owner only, and only once expired.
     /// @dev Reverts rather than succeeding with nothing done: wrong caller, too early, zero recipient,
-    /// empty vault, or a recipient that refuses the ETH. Claim records are untouched.
+    /// the vault itself as recipient (its own `receive` would take the ETH straight back), empty vault,
+    /// or a recipient that refuses the ETH. Claim records are untouched.
     function sweepAfterExpiry(address payable to) external nonReentrant {
         if (msg.sender != OWNER) revert NotOwner();
         if (block.timestamp < EXPIRES_AT) revert NotYetExpired();
         if (to == address(0)) revert ZeroRecipient();
+        if (to == address(this)) revert SelfRecipient();
 
         uint256 amount = address(this).balance;
         if (amount == 0) revert NothingToSweep();

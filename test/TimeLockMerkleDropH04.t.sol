@@ -116,8 +116,9 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         assertTrue(fixture.verifyLeaf(fixtureLeaves[2], proof), "after expiry");
     }
 
-    /// @dev Property of `MerkleProof.verify`, which the brief fixes as the check: the root itself with
-    /// an empty proof verifies, on the production contract too. See README, "Known properties".
+    /// @dev Property of `MerkleProof.verify`, which the brief fixes as the check of `verifyLeaf`: the
+    /// root itself with an empty proof verifies, on the production contract too. `claim` does not accept
+    /// that pair (see the tests below). See README, "Known properties".
     function test_verifyLeaf_rootWithEmptyProofVerifies_documentedProperty() public view {
         assertTrue(drop.verifyLeaf(PRODUCTION_ROOT, _noProof()));
         assertTrue(fixture.verifyLeaf(fixtureRoot, _noProof()));
@@ -134,7 +135,9 @@ contract TimeLockMerkleDropH04Test is DropFixture {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // claim: the window, on the contract exactly as built
+    // claim: the window, on the contract exactly as built. No valid pair can be formed for the
+    // production root without the requester's leaves, so only refusals can be shown here; the valid
+    // claims at both ends of the window follow below on the same runtime with the root swapped.
     // ---------------------------------------------------------------------------------------------
 
     function test_production_claim_revertsOneSecondBeforeUnlock() public {
@@ -144,30 +147,52 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         assertFalse(drop.isClaimed(0));
     }
 
-    function test_production_claim_succeedsAtUnlock() public {
+    /// @dev The public root with no proof is the one pair anybody can form without the tree. It must not
+    /// record a claim, at either end of the window, for any caller.
+    function test_production_claim_refusesRootWithEmptyProofAtUnlock() public {
         vm.warp(UNLOCK_AT);
-        vm.expectEmit(true, true, true, true, address(drop));
-        emit DropClaimed(4, 0, alice, PRODUCTION_ROOT, uint64(UNLOCK_AT));
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
         vm.prank(alice);
         drop.claim(0, PRODUCTION_ROOT, _noProof());
-        _assertRecord(drop, 0, alice, PRODUCTION_ROOT, UNLOCK_AT);
+        _assertNoRecord(drop, 0);
     }
 
-    function test_production_claim_succeedsInLastSecond() public {
+    function test_production_claim_refusesRootWithEmptyProofInLastSecond() public {
         vm.warp(EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
         vm.prank(alice);
         drop.claim(77, PRODUCTION_ROOT, _noProof());
-        _assertRecord(drop, 77, alice, PRODUCTION_ROOT, EXPIRES_AT - 1);
+        _assertNoRecord(drop, 77);
     }
 
-    function test_production_claim_revertsOnDuplicate() public {
+    function test_production_claim_rootWithEmptyProofCannotSquatIndices() public {
         vm.warp(UNLOCK_AT);
-        vm.prank(alice);
-        drop.claim(5, PRODUCTION_ROOT, _noProof());
-        vm.expectRevert(TimeLockMerkleDropH04.AlreadyClaimed.selector);
-        vm.prank(bob);
-        drop.claim(5, PRODUCTION_ROOT, _noProof());
-        _assertRecord(drop, 5, alice, PRODUCTION_ROOT, UNLOCK_AT);
+        vm.recordLogs();
+        for (uint256 i; i < 24; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+            vm.prank(bob);
+            drop.claim(i, PRODUCTION_ROOT, _noProof());
+        }
+        for (uint256 i; i < 24; ++i) {
+            _assertNoRecord(drop, i);
+        }
+        assertEq(vm.getRecordedLogs().length, 0, "no DropClaimed for a non-member");
+    }
+
+    function testFuzz_production_claim_refusesEmptyProofForAnyLeaf(
+        uint256 index,
+        bytes32 leaf,
+        address caller,
+        uint256 time
+    ) public {
+        vm.warp(bound(time, UNLOCK_AT, EXPIRES_AT - 1));
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        vm.prank(caller);
+        drop.claim(index, leaf, _noProof());
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        vm.prank(caller);
+        drop.claim(index, PRODUCTION_ROOT, _noProof());
+        _assertNoRecord(drop, index);
     }
 
     function test_production_claim_revertsAtExpiry() public {
@@ -321,6 +346,13 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
         drop.claim(4, fixtureRoot, _noProof());
 
+        // Each contract's own root with no proof: `verifyLeaf` is true, `claim` refuses all the same.
+        assertTrue(fixture.verifyLeaf(fixtureRoot, _noProof()));
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        fixture.claim(4, fixtureRoot, _noProof());
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        drop.claim(4, PRODUCTION_ROOT, _noProof());
+
         // Nothing above left a trace, and the valid proof still works.
         assertFalse(fixture.isClaimed(4));
         fixture.claim(4, fixtureLeaves[4], good);
@@ -336,6 +368,50 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
         fixture.claim(index, leaf, proof);
         assertFalse(fixture.isClaimed(index));
+    }
+
+    /// @dev The scenario of the review: an outsider tries to take a holder's index with the public root.
+    /// It is refused, and the holder then records the leaf under the index it was issued for.
+    function test_claim_rootWithEmptyProofCannotDisplaceAHolder() public {
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        vm.prank(bob);
+        fixture.claim(1, fixtureRoot, _noProof());
+        _assertNoRecord(fixture, 1);
+
+        vm.prank(_account(1));
+        fixture.claim(1, fixtureLeaves[1], _proof(1));
+        _assertRecord(fixture, 1, _account(1), fixtureLeaves[1], UNLOCK_AT);
+    }
+
+    function testFuzz_claim_refusesEmptyProofWhateverTheLeaf(uint256 index, bytes32 leaf, address caller, uint256 time)
+        public
+    {
+        vm.warp(bound(time, UNLOCK_AT, EXPIRES_AT - 1));
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        vm.prank(caller);
+        fixture.claim(index, leaf, _noProof());
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        vm.prank(caller);
+        fixture.claim(index, fixtureRoot, _noProof());
+        _assertNoRecord(fixture, index);
+    }
+
+    /// @dev What the empty-proof rule does not cover, pinned so that nobody assumes otherwise: an inner
+    /// node together with the upper part of a published proof still verifies, because the contract is
+    /// given neither the depth of the tree nor the leaf encoding. See README, "Known properties".
+    function test_claim_innerNodeWithUpperProofStillVerifies_documentedProperty() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory full = _proof(0);
+        assertGt(full.length, 1, "fixture proof must have several levels");
+        bytes32 inner = MerkleTree.hashPair(fixtureLeaves[0], full[0]);
+        bytes32[] memory upper = new bytes32[](full.length - 1);
+        for (uint256 i; i < upper.length; ++i) {
+            upper[i] = full[i + 1];
+        }
+        vm.prank(bob);
+        fixture.claim(3000, inner, upper);
+        _assertRecord(fixture, 3000, bob, inner, UNLOCK_AT);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -420,18 +496,18 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         uint256[8] memory indices = [uint256(0), 1, 255, 256, 257, 511, type(uint256).max - 1, type(uint256).max];
         for (uint256 i; i < indices.length; ++i) {
             for (uint256 j = i; j < indices.length; ++j) {
-                assertFalse(drop.isClaimed(indices[j]), "not yet claimed");
+                assertFalse(fixture.isClaimed(indices[j]), "not yet claimed");
             }
-            drop.claim(indices[i], PRODUCTION_ROOT, _noProof());
+            fixture.claim(indices[i], fixtureLeaves[0], _proof(0));
             for (uint256 j; j <= i; ++j) {
-                assertTrue(drop.isClaimed(indices[j]), "claimed stays claimed");
+                assertTrue(fixture.isClaimed(indices[j]), "claimed stays claimed");
             }
         }
-        assertFalse(drop.isClaimed(2), "neighbour bit untouched");
-        assertFalse(drop.isClaimed(254), "neighbour bit untouched");
-        assertFalse(drop.isClaimed(258), "neighbour bit untouched");
-        assertFalse(drop.isClaimed(512), "neighbour word untouched");
-        assertFalse(drop.isClaimed(type(uint256).max - 2), "neighbour bit untouched");
+        assertFalse(fixture.isClaimed(2), "neighbour bit untouched");
+        assertFalse(fixture.isClaimed(254), "neighbour bit untouched");
+        assertFalse(fixture.isClaimed(258), "neighbour bit untouched");
+        assertFalse(fixture.isClaimed(512), "neighbour word untouched");
+        assertFalse(fixture.isClaimed(type(uint256).max - 2), "neighbour bit untouched");
     }
 
     /// @dev Storage layout: slot 0 is the reentrancy status, slot 1 the bitmap mapping. Index `i` lives
@@ -440,39 +516,39 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         vm.warp(UNLOCK_AT);
         bytes32 word0 = keccak256(abi.encode(uint256(0), uint256(1)));
         bytes32 word1 = keccak256(abi.encode(uint256(1), uint256(1)));
-        assertEq(uint256(vm.load(address(drop), word0)), 0);
+        assertEq(uint256(vm.load(address(fixture), word0)), 0);
 
-        drop.claim(0, PRODUCTION_ROOT, _noProof());
-        assertEq(uint256(vm.load(address(drop), word0)), 1, "bit 0");
-        drop.claim(1, PRODUCTION_ROOT, _noProof());
-        assertEq(uint256(vm.load(address(drop), word0)), 3, "bits 0 and 1 share the word");
-        drop.claim(255, PRODUCTION_ROOT, _noProof());
-        assertEq(uint256(vm.load(address(drop), word0)), 3 | (1 << 255), "bit 255 is the top of the same word");
-        assertEq(uint256(vm.load(address(drop), word1)), 0, "next word still empty");
-        drop.claim(256, PRODUCTION_ROOT, _noProof());
-        assertEq(uint256(vm.load(address(drop), word1)), 1, "index 256 opens the next word");
-        assertEq(uint256(vm.load(address(drop), word0)), 3 | (1 << 255), "first word unchanged");
+        fixture.claim(0, fixtureLeaves[0], _proof(0));
+        assertEq(uint256(vm.load(address(fixture), word0)), 1, "bit 0");
+        fixture.claim(1, fixtureLeaves[0], _proof(0));
+        assertEq(uint256(vm.load(address(fixture), word0)), 3, "bits 0 and 1 share the word");
+        fixture.claim(255, fixtureLeaves[0], _proof(0));
+        assertEq(uint256(vm.load(address(fixture), word0)), 3 | (1 << 255), "bit 255 is the top of the same word");
+        assertEq(uint256(vm.load(address(fixture), word1)), 0, "next word still empty");
+        fixture.claim(256, fixtureLeaves[0], _proof(0));
+        assertEq(uint256(vm.load(address(fixture), word1)), 1, "index 256 opens the next word");
+        assertEq(uint256(vm.load(address(fixture), word0)), 3 | (1 << 255), "first word unchanged");
     }
 
     function testFuzz_bitmap_claimsAreIndependent(uint256 a, uint256 b) public {
         vm.assume(a != b);
         vm.warp(UNLOCK_AT);
         vm.prank(alice);
-        drop.claim(a, PRODUCTION_ROOT, _noProof());
-        assertTrue(drop.isClaimed(a));
-        assertFalse(drop.isClaimed(b), "another index is unaffected");
-        (address none,,) = drop.claimRecord(b);
+        fixture.claim(a, fixtureLeaves[0], _proof(0));
+        assertTrue(fixture.isClaimed(a));
+        assertFalse(fixture.isClaimed(b), "another index is unaffected");
+        (address none,,) = fixture.claimRecord(b);
         assertEq(none, address(0));
 
         vm.prank(bob);
-        drop.claim(b, PRODUCTION_ROOT, _noProof());
-        _assertRecord(drop, a, alice, PRODUCTION_ROOT, UNLOCK_AT);
-        _assertRecord(drop, b, bob, PRODUCTION_ROOT, UNLOCK_AT);
+        fixture.claim(b, fixtureLeaves[0], _proof(0));
+        _assertRecord(fixture, a, alice, fixtureLeaves[0], UNLOCK_AT);
+        _assertRecord(fixture, b, bob, fixtureLeaves[0], UNLOCK_AT);
 
         vm.expectRevert(TimeLockMerkleDropH04.AlreadyClaimed.selector);
-        drop.claim(a, PRODUCTION_ROOT, _noProof());
+        fixture.claim(a, fixtureLeaves[0], _proof(0));
         vm.expectRevert(TimeLockMerkleDropH04.AlreadyClaimed.selector);
-        drop.claim(b, PRODUCTION_ROOT, _noProof());
+        fixture.claim(b, fixtureLeaves[0], _proof(0));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -520,9 +596,9 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         _assertRecord(fixture, index, caller, fixtureLeaves[position], time);
     }
 
-    /// @dev Trees of every small size, including odd ones and the single-leaf tree whose root is its leaf.
+    /// @dev Trees of every small size from two leaves up, including odd ones.
     function testFuzz_claim_anyLeafOfAnyTree(uint256 size, uint256 position, uint256 wrong, uint256 time) public {
-        size = bound(size, 1, 40);
+        size = bound(size, 2, 40);
         position = bound(position, 0, size - 1);
         bytes32[] memory leaves = new bytes32[](size);
         for (uint256 i; i < size; ++i) {
@@ -532,16 +608,38 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         bytes32[] memory proof = MerkleTree.proof(leaves, position);
         vm.warp(bound(time, UNLOCK_AT, EXPIRES_AT - 1));
 
-        if (size > 1) {
-            wrong = bound(wrong, 0, size - 1);
-            vm.assume(wrong != position);
-            vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
-            patched.claim(position, leaves[wrong], proof);
-        }
+        assertGt(proof.length, 0, "every leaf of a tree with two or more leaves has a sibling");
+
+        wrong = bound(wrong, 0, size - 1);
+        vm.assume(wrong != position);
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        patched.claim(position, leaves[wrong], proof);
+
+        bytes32 patchedRoot = patched.MERKLE_ROOT();
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        patched.claim(position, patchedRoot, _noProof());
 
         assertTrue(patched.verifyLeaf(leaves[position], proof));
         patched.claim(position, leaves[position], proof);
         assertTrue(patched.isClaimed(position));
+    }
+
+    /// @dev The stated precondition of the empty-proof rule: the tree must have at least two leaves. The
+    /// only leaf of a single-leaf tree is its root, its only proof is the empty one, and it cannot claim.
+    function test_claim_singleLeafTreeCannotBeClaimed_documentedProperty() public {
+        bytes32[] memory leaves = new bytes32[](1);
+        leaves[0] = _leaf(10_000, _account(10_000));
+        TimeLockMerkleDropH04 patched = _deployWithRoot(MerkleTree.root(leaves));
+        bytes32[] memory proof = MerkleTree.proof(leaves, 0);
+        assertEq(proof.length, 0);
+        assertEq(patched.MERKLE_ROOT(), leaves[0]);
+        assertTrue(patched.verifyLeaf(leaves[0], proof));
+
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH04.InvalidProof.selector);
+        vm.prank(_account(10_000));
+        patched.claim(0, leaves[0], proof);
+        _assertNoRecord(patched, 0);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -594,5 +692,13 @@ contract TimeLockMerkleDropH04Test is DropFixture {
         assertEq(claimant, expectedClaimant, "claimant");
         assertEq(leaf, expectedLeaf, "leaf");
         assertEq(uint256(claimedAt), expectedTime, "claimedAt");
+    }
+
+    function _assertNoRecord(TimeLockMerkleDropH04 target, uint256 index) internal view {
+        assertFalse(target.isClaimed(index), "isClaimed");
+        (address claimant, bytes32 leaf, uint64 claimedAt) = target.claimRecord(index);
+        assertEq(claimant, address(0), "claimant");
+        assertEq(leaf, bytes32(0), "leaf");
+        assertEq(uint256(claimedAt), 0, "claimedAt");
     }
 }

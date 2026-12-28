@@ -25,6 +25,8 @@ contract DropHandler is Test {
     bool public claimedOutsideWindow;
     bool public claimedTwice;
     bool public claimedWithBadProof;
+    bool public claimedWithEmptyProof;
+    bool public sweptToVault;
     bool public sweptBeforeExpiry;
     bool public sweptByNonOwner;
     uint256 public successfulClaims;
@@ -70,6 +72,15 @@ contract DropHandler is Test {
         } catch {}
     }
 
+    /// @dev The public root, or any other word, with no proof at all.
+    function claimWithEmptyProof(uint256 index, bytes32 leaf, bool useRoot, address caller) external {
+        if (useRoot) leaf = DROP.MERKLE_ROOT();
+        vm.prank(caller);
+        try DROP.claim(index, leaf, new bytes32[](0)) {
+            claimedWithEmptyProof = true;
+        } catch {}
+    }
+
     function deposit(uint256 amount) external {
         amount = bound(amount, 1, 10 ether);
         vm.deal(address(this), amount);
@@ -86,6 +97,14 @@ contract DropHandler is Test {
             if (block.timestamp < EXPIRES_AT) sweptBeforeExpiry = true;
             swept += balance;
             ++successfulSweeps;
+        } catch {}
+    }
+
+    /// @dev A sweep that names the vault as recipient would log a movement that did not happen.
+    function sweepToVault() external {
+        vm.prank(LAUNCH_OWNER);
+        try DROP.sweepAfterExpiry(payable(address(DROP))) {
+            sweptToVault = true;
         } catch {}
     }
 
@@ -120,6 +139,9 @@ contract TimeLockMerkleDropH04InvariantTest is DropFixture {
         assertEq(handler.successfulSweeps(), 0, "no sweep before expiry");
 
         vm.warp(UNLOCK_AT);
+        handler.claimWithEmptyProof(7, bytes32(0), true, address(0xBAD));
+        assertFalse(handler.claimedWithEmptyProof(), "the root with no proof records nothing");
+        assertFalse(fixture.isClaimed(7));
         handler.claimValid(7, 2, address(0xA11CE));
         handler.claimValid(7, 3, address(0xB0B));
         assertEq(handler.successfulClaims(), 1, "one claim for one index");
@@ -130,6 +152,9 @@ contract TimeLockMerkleDropH04InvariantTest is DropFixture {
         assertEq(handler.successfulClaims(), 1, "no claim at expiry");
         handler.sweepAsStranger(address(0xB0B), payable(address(0xB0B)));
         assertEq(handler.swept(), 0);
+        handler.sweepToVault();
+        assertFalse(handler.sweptToVault(), "the vault is not a recipient");
+        assertEq(address(fixture).balance, handler.deposited());
         handler.sweepAsOwner(0);
         assertEq(handler.successfulSweeps(), 1);
         assertEq(handler.swept(), handler.deposited());
@@ -150,6 +175,7 @@ contract TimeLockMerkleDropH04InvariantTest is DropFixture {
         assertFalse(handler.claimedOutsideWindow(), "a claim succeeded outside the window");
         assertFalse(handler.claimedTwice(), "an index was claimed twice");
         assertFalse(handler.claimedWithBadProof(), "a claim succeeded with an invalid proof");
+        assertFalse(handler.claimedWithEmptyProof(), "a claim succeeded with an empty proof");
         if (block.timestamp < UNLOCK_AT) assertEq(handler.claimedCount(), 0, "claims before unlock");
     }
 
@@ -171,6 +197,7 @@ contract TimeLockMerkleDropH04InvariantTest is DropFixture {
         assertEq(address(fixture).balance, handler.deposited() - handler.swept(), "conservation");
         assertFalse(handler.sweptBeforeExpiry(), "swept before expiry");
         assertFalse(handler.sweptByNonOwner(), "swept by a non-owner");
+        assertFalse(handler.sweptToVault(), "a sweep to the vault itself succeeded");
         if (block.timestamp < EXPIRES_AT) assertEq(handler.swept(), 0, "nothing leaves before expiry");
     }
 }

@@ -10,11 +10,12 @@ import {MerkleTree} from "./MerkleTree.sol";
 /// The production root is a constant whose leaves are not part of this repository, so two instances
 /// are used:
 /// - `drop`: the contract exactly as built. The only `(leaf, proof)` pair that can be formed for it
-///   without the requester's leaf data is the degenerate `(MERKLE_ROOT, [])`, which OpenZeppelin's
-///   `MerkleProof.verify` accepts for any root. It is enough to walk every time and bitmap branch.
+///   without the requester's leaf data is the degenerate `(MERKLE_ROOT, [])`. `verifyLeaf` accepts it,
+///   as OpenZeppelin's `MerkleProof.verify` does for any root, and `claim` refuses it. So `drop` shows
+///   constants, time gating, refusals and the sweep, and no claim can be recorded on it here.
 /// - `fixture`: the same runtime bytecode with nothing changed but the 32-byte root, swapped with
-///   `vm.etch` for the root of a tree built here. It exercises real multi-level proofs against the
-///   code that ships rather than against a subclass or a copy.
+///   `vm.etch` for the root of a tree built here. It exercises real multi-level proofs, and with them
+///   every successful claim, against the code that ships rather than against a subclass or a copy.
 abstract contract DropFixture is Test {
     uint256 internal constant UNLOCK_AT = 1_798_664_400;
     uint256 internal constant EXPIRES_AT = 1_798_750_800;
@@ -129,15 +130,17 @@ contract ReenteringOwner {
 contract ClaimingReceiver {
     TimeLockMerkleDropH04 private immutable DROP;
     bytes32 private immutable LEAF;
+    bytes32[] private proof;
     bytes4 public nestedError;
 
-    constructor(TimeLockMerkleDropH04 drop_, bytes32 leaf_) {
+    constructor(TimeLockMerkleDropH04 drop_, bytes32 leaf_, bytes32[] memory proof_) {
         DROP = drop_;
         LEAF = leaf_;
+        proof = proof_;
     }
 
     receive() external payable {
-        try DROP.claim(999, LEAF, new bytes32[](0)) {
+        try DROP.claim(999, LEAF, proof) {
             nestedError = bytes4(0);
         } catch (bytes memory reason) {
             nestedError = bytes4(reason);

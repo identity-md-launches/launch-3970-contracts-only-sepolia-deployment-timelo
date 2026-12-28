@@ -1,0 +1,7 @@
+out/
+cache/
+broadcast/
+artifacts/
+test/scratch/
+# Residue of fetching OpenZeppelin: this machine would not let the file be deleted. Not part of the project.
+lib/oz-full/

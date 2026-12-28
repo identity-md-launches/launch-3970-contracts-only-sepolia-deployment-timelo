@@ -4,8 +4,9 @@ pragma solidity ^0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH04 as Drop} from "../src/TimeLockMerkleDropH04.sol";
 import {DropFixture, RejectingReceiver} from "./utils/DropFixture.sol";
+import {MerkleTree} from "./utils/MerkleTree.sol";
 
-/// @dev Model the production drop with a fixed amount of ETH in circulation.
+/// @dev Model the drop (production runtime, root swapped for a known tree) with a fixed amount of ETH in circulation.
 /// Expected balances and first claims follow the inputs, independently of call success.
 contract LifecycleHandler is Test {
     Drop private immutable VAULT;
@@ -14,22 +15,25 @@ contract LifecycleHandler is Test {
     bytes32 private immutable ROOT;
     address private immutable REJECTING = address(new RejectingReceiver());
 
+    bytes32[] private leaves;
     address[3] private actors;
     mapping(address => uint256) private balances;
     // Keep the domain small so that the fuzzer revisits occupied indices.
     uint256[6] private indices = [uint256(0), 1, 255, 256, 257, type(uint256).max];
     mapping(uint256 => address) private firstCaller;
+    mapping(uint256 => bytes32) private firstLeaf;
     mapping(uint256 => uint256) private firstTime;
 
     bool public wrongStatus;
     bool public wrongReturnData;
 
-    constructor(Drop vault, address[3] memory accounts) {
+    constructor(Drop vault, address[3] memory accounts, bytes32[] memory leaves_) {
         VAULT = vault;
         OPEN = vault.UNLOCK_AT();
         END = vault.EXPIRES_AT();
         ROOT = vault.MERKLE_ROOT();
         actors = accounts;
+        leaves = leaves_;
         for (uint256 i; i < actors.length; ++i) {
             balances[actors[i]] = 1 ether;
             vm.deal(actors[i], 1 ether);
@@ -59,11 +63,20 @@ contract LifecycleHandler is Test {
         _call(sender, amount, "", bytes4(0));
     }
 
-    function claim(uint256 who, uint256 indexSeed, bool valid) external {
+    /// @dev An invalid claim is either the public root with no proof, which `verifyLeaf` accepts and
+    /// `claim` must not, or a foreign leaf with a member's proof.
+    function claim(uint256 who, uint256 indexSeed, uint256 position, bool valid) external {
         address sender = actors[who % actors.length];
         uint256 index = indices[indexSeed % indices.length];
-        // With no siblings OpenZeppelin compares the supplied hash directly to the root.
-        bytes32 leaf = valid ? ROOT : ~ROOT;
+        position %= leaves.length;
+        bytes32 leaf = leaves[position];
+        bytes32[] memory proof = MerkleTree.proof(leaves, position);
+        if (!valid && position % 2 == 0) {
+            leaf = ROOT;
+            proof = new bytes32[](0);
+        } else if (!valid) {
+            leaf = ~leaf;
+        }
         bytes4 error;
         if (block.timestamp < OPEN) {
             error = Drop.NotYetUnlocked.selector;
@@ -75,14 +88,15 @@ contract LifecycleHandler is Test {
             error = Drop.InvalidProof.selector;
         } else {
             firstCaller[index] = sender;
+            firstLeaf[index] = leaf;
             firstTime[index] = block.timestamp;
         }
-        _call(sender, 0, abi.encodeCall(VAULT.claim, (index, leaf, new bytes32[](0))), error);
+        _call(sender, 0, abi.encodeCall(VAULT.claim, (index, leaf, proof)), error);
     }
 
     function sweep(uint256 who, uint256 destination) external {
         address sender = actors[who % actors.length];
-        address[5] memory recipients = [actors[0], actors[1], actors[2], REJECTING, address(0)];
+        address[6] memory recipients = [actors[0], actors[1], actors[2], REJECTING, address(0), address(VAULT)];
         address to = recipients[destination % recipients.length];
         uint256 held = balances[address(VAULT)];
         bytes4 error;
@@ -92,6 +106,8 @@ contract LifecycleHandler is Test {
             error = Drop.NotYetExpired.selector;
         } else if (to == address(0)) {
             error = Drop.ZeroRecipient.selector;
+        } else if (to == address(VAULT)) {
+            error = Drop.SelfRecipient.selector;
         } else if (held == 0) {
             error = Drop.NothingToSweep.selector;
         } else if (to == REJECTING) {
@@ -128,7 +144,7 @@ contract LifecycleHandler is Test {
             assertEq(VAULT.isClaimed(index), used, "bitmap");
             (address claimant, bytes32 leaf, uint64 claimedAt) = VAULT.claimRecord(index);
             assertEq(claimant, firstCaller[index], "claimant");
-            assertEq(leaf, used ? ROOT : bytes32(0), "leaf");
+            assertEq(leaf, firstLeaf[index], "leaf");
             assertEq(claimedAt, firstTime[index], "timestamp");
         }
     }
@@ -139,23 +155,27 @@ contract TimeLockMerkleDropH04LifecycleTest is DropFixture {
     LifecycleHandler private handler;
 
     function setUp() public override {
+        super.setUp();
         vm.chainId(11_155_111);
         vm.warp(UNLOCK_AT - 1);
-        drop = new Drop();
-        handler = new LifecycleHandler(drop, [LAUNCH_OWNER, _account(0), _account(1)]);
+        handler = new LifecycleHandler(fixture, [LAUNCH_OWNER, _account(0), _account(1)], fixtureLeaves);
         targetContract(address(handler));
     }
 
     function test_claimSurvivesRejectedPaymentAndRecycledDeposits() public {
         handler.deposit(1, 1 ether);
         handler.advance(0);
-        handler.claim(2, 5, true);
-        handler.claim(1, 5, false);
-        assertTrue(drop.isClaimed(type(uint256).max));
+        handler.claim(1, 5, 0, false); // the root with no proof
+        handler.claim(1, 5, 1, false); // a foreign leaf
+        assertFalse(fixture.isClaimed(type(uint256).max));
+        handler.claim(2, 5, 6, true);
+        handler.claim(1, 5, 0, true); // too late: the index is taken
+        assertTrue(fixture.isClaimed(type(uint256).max));
 
         vm.warp(EXPIRES_AT);
         handler.sweep(0, 3); // refusing recipient
-        assertEq(address(drop).balance, 1 ether);
+        handler.sweep(0, 5); // the vault itself
+        assertEq(address(fixture).balance, 1 ether);
         handler.sweep(0, 2);
         assertEq(_account(1).balance, 2 ether);
         handler.deposit(2, 2 ether);
@@ -173,12 +193,12 @@ contract TimeLockMerkleDropH04LifecycleTest is DropFixture {
 
     function invariant_onlyTheIntendedRecipientGetsTheFullSweep() public view {
         handler.checkBalances();
-        assertEq(drop.totalSupply(), 0);
+        assertEq(fixture.totalSupply(), 0);
     }
 
     function invariant_allIndicesMatchTheFirstValidClaimOrRemainEmpty() public view {
         handler.checkRecords();
-        assertEq(drop.isWindowOpen(), block.timestamp >= UNLOCK_AT && block.timestamp < EXPIRES_AT);
+        assertEq(fixture.isWindowOpen(), block.timestamp >= UNLOCK_AT && block.timestamp < EXPIRES_AT);
     }
 
     /// @dev After any history the owner can still recover every remaining wei.
@@ -187,7 +207,7 @@ contract TimeLockMerkleDropH04LifecycleTest is DropFixture {
         handler.sweep(0, 1);
         invariant_callsSucceedOrReturnTheExactError();
         handler.checkBalances();
-        assertEq(address(drop).balance, 0);
+        assertEq(address(fixture).balance, 0);
         handler.checkRecords();
     }
 }

@@ -22,24 +22,30 @@ contract TimeLockMerkleDropH04BoundariesTest is DropFixture {
         assertEq(address(vault), predicted);
         assertEq(vault.owner(), LAUNCH_OWNER);
         assertEq(predicted.balance, 1 wei);
+        assertEq(predicted.code, address(drop).code, "the factory deploys the production runtime");
+        // Same runtime, storage and balance; only the root changes, so that real proofs exist.
+        vm.etch(predicted, address(fixture).code);
 
-        bytes32[] memory proof = _noProof();
+        bytes32 leaf = fixtureLeaves[0];
+        bytes32[] memory proof = _proof(0);
+        bytes32 lastLeaf = fixtureLeaves[6];
+        bytes32[] memory lastProof = _proof(6);
         address first = _account(255);
         address payable last = payable(_account(256));
         vm.expectRevert(Drop.NotYetUnlocked.selector);
         vm.prank(first);
-        vault.claim(255, PRODUCTION_ROOT, proof);
+        vault.claim(255, leaf, proof);
 
         vm.warp(UNLOCK_AT);
         vm.prank(first);
-        vault.claim(255, PRODUCTION_ROOT, proof);
+        vault.claim(255, leaf, proof);
         vm.expectRevert(Drop.AlreadyClaimed.selector);
         vm.prank(last);
-        vault.claim(255, ~PRODUCTION_ROOT, proof);
+        vault.claim(255, ~leaf, proof);
 
         vm.warp(EXPIRES_AT - 1);
         vm.prank(last);
-        vault.claim(256, PRODUCTION_ROOT, proof);
+        vault.claim(256, lastLeaf, lastProof);
         vm.expectRevert(Drop.NotYetExpired.selector);
         vm.prank(LAUNCH_OWNER);
         vault.sweepAfterExpiry(last);
@@ -49,7 +55,7 @@ contract TimeLockMerkleDropH04BoundariesTest is DropFixture {
         vm.warp(EXPIRES_AT);
         // Expiry takes priority even when both the index and proof would fail.
         vm.expectRevert(Drop.DropExpired.selector);
-        vault.claim(255, ~PRODUCTION_ROOT, proof);
+        vault.claim(255, ~leaf, proof);
         vm.expectRevert(Drop.NotOwner.selector);
         vm.prank(address(factory), LAUNCH_OWNER);
         vault.sweepAfterExpiry(last);
@@ -58,29 +64,30 @@ contract TimeLockMerkleDropH04BoundariesTest is DropFixture {
         assertEq(predicted.balance, 0);
         assertEq(last.balance, 1 wei);
         assertEq(vault.totalSupply(), 0);
-        _checkRecord(vault, 255, first, PRODUCTION_ROOT, UNLOCK_AT);
-        _checkRecord(vault, 256, last, PRODUCTION_ROOT, EXPIRES_AT - 1);
+        _checkRecord(vault, 255, first, leaf, UNLOCK_AT);
+        _checkRecord(vault, 256, last, lastLeaf, EXPIRES_AT - 1);
     }
 
     function test_fillingTheFinalBitmapWordPreservesEveryRecord() public {
         uint256 last = type(uint256).max;
-        bytes32[] memory proof = _noProof();
         for (uint256 i; i < 256; ++i) {
             uint256 index = last - i;
             vm.warp(UNLOCK_AT + i);
-            assertFalse(drop.isClaimed(index));
+            uint256 position = i % FIXTURE_LEAVES;
+            bytes32[] memory proof = _proof(position);
+            assertFalse(fixture.isClaimed(index));
             vm.prank(_account(index));
-            drop.claim(index, PRODUCTION_ROOT, proof);
+            fixture.claim(index, fixtureLeaves[position], proof);
         }
 
         // The bitmap follows ReentrancyGuard's status at slot zero.
         bytes32 slot = keccak256(abi.encode(last / 256, uint256(1)));
-        assertEq(uint256(vm.load(address(drop), slot)), type(uint256).max);
+        assertEq(uint256(vm.load(address(fixture), slot)), type(uint256).max);
         for (uint256 i; i < 256; ++i) {
-            _checkRecord(drop, last - i, _account(last - i), PRODUCTION_ROOT, UNLOCK_AT + i);
+            _checkRecord(fixture, last - i, _account(last - i), fixtureLeaves[i % FIXTURE_LEAVES], UNLOCK_AT + i);
         }
-        _checkRecord(drop, last - 256, address(0), bytes32(0), 0);
-        _checkRecord(drop, 0, address(0), bytes32(0), 0);
+        _checkRecord(fixture, last - 256, address(0), bytes32(0), 0);
+        _checkRecord(fixture, 0, address(0), bytes32(0), 0);
     }
 
     /// @dev A timestamp reduced to uint64 before checking it would reopen the drop.
